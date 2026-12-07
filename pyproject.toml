@@ -20,6 +20,7 @@ dependencies = [
     "pyhmmer>=0.12.1",
     "dcatoolkit>=0.4.0",
     "dca",
+    "boto3>=1.43.123",
 ]
 
 [tool.uv]
@@ -37,4 +38,8 @@ preset = "strict"
 [dependency-groups]
 dev = [
     "django-stubs>=6.1.2",
+]
+lambda = [
+    "boto3>=1.43.123",
+    "pyhmmer>=0.12.1",
 ]
