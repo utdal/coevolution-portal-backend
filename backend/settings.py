@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from celery.schedules import crontab
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -144,7 +145,18 @@ CELERY_TASK_TRACK_STARTED = True
 CELERY_BROKER_TRANSPORT_OPTIONS = {
     'priority_steps': list(range(10)),
     'queue_order_strategy': 'priority',
+    # search_shard acknowledges its message only after finishing (acks_late), and Redis re-delivers any
+    # unacknowledged message after this many seconds. Must be well above the longest shard search.
+    'visibility_timeout': 7200,
 }
+# Shard searches run on their own queue, consumed by the celery-search worker, so they never wait behind
+# (or block) DCA, mapping and the other tasks on the default "celery" queue.
+CELERY_TASK_ROUTES = {
+    'api.tasks.search_shard': {'queue': 'search'},
+}
+# Each worker process reserves only the task it is running. Shards are long, so reserving extras would leave
+# them waiting behind a busy process while other processes sit idle.
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 
 CELERY_BEAT_SCHEDULE = {
     "sample_task": {
@@ -195,5 +207,35 @@ HMM_DATABASE_SHARD_PATTERN = '*.fasta.zst'
 # Total sequences across all shards; E-values are computed against this. Must match the shard set.
 # Override in .env (HMM_DATABASE_Z=...) when the shards change, then restart.
 HMM_DATABASE_Z = int(os.getenv('HMM_DATABASE_Z', '252761752'))
-# Switch between the sharded search and the single-file search (HMM_DATABASE). Set in .env, then restart.
-HMM_SEARCH_SHARDED = os.getenv('HMM_SEARCH_SHARDED', 'False') == 'True'
+# How MSA searches run: "single" searches the single file HMM_DATABASE in one task; "chord" searches the shards
+# in parallel on the celery-search worker. Set in .env, then restart.
+HMM_SEARCH_BACKENDS = ('single', 'chord', 'lambda')
+HMM_SEARCH_BACKEND = os.getenv('HMM_SEARCH_BACKEND', 'single')
+if HMM_SEARCH_BACKEND not in HMM_SEARCH_BACKENDS:
+    raise ImproperlyConfigured(f"HMM_SEARCH_BACKEND must be one of {HMM_SEARCH_BACKENDS}, not {HMM_SEARCH_BACKEND!r}.")
+# The search worker's pool follows the mode: processes that each search a shard on this machine's CPUs (chord), or
+# threads that each wait on one Lambda (lambda). Only the celery-search service sets CELERY_SEARCH_WORKER: a
+# configured worker_pool overrides even an explicit --pool=prefork, and the main worker must stay on processes.
+if os.getenv('CELERY_SEARCH_WORKER') == '1':
+    if HMM_SEARCH_BACKEND == 'lambda':
+        CELERY_WORKER_POOL = 'threads'
+        CELERY_WORKER_CONCURRENCY = int(os.getenv('LAMBDA_CONCURRENCY', '96'))
+    else:
+        CELERY_WORKER_POOL = 'prefork'
+        CELERY_WORKER_CONCURRENCY = int(os.getenv('SEARCH_CONCURRENCY', '4'))
+# Lambda backend: the shards are in S3 and each is searched by one run of the search Lambda, which writes its
+# signed hits under the runs prefix. AWS credentials come from boto3's usual sources (instance profile, AWS_PROFILE).
+AWS_REGION = os.getenv('AWS_REGION', '')
+SEARCH_S3_BUCKET = os.getenv('SEARCH_S3_BUCKET', '')
+SEARCH_S3_SHARD_PREFIX = os.getenv('SEARCH_S3_SHARD_PREFIX', '')
+SEARCH_S3_RUNS_PREFIX = os.getenv('SEARCH_S3_RUNS_PREFIX', 'runs/')
+SEARCH_LAMBDA_FUNCTION = os.getenv('SEARCH_LAMBDA_FUNCTION', '')
+# Shared with the Lambda; results not signed with it are never unpickled.
+SEARCH_RESULT_HMAC_KEY = os.getenv('SEARCH_RESULT_HMAC_KEY', '')
+if HMM_SEARCH_BACKEND == 'lambda':
+    _missing = [
+        name for name in ('AWS_REGION', 'SEARCH_S3_BUCKET', 'SEARCH_S3_SHARD_PREFIX', 'SEARCH_LAMBDA_FUNCTION', 'SEARCH_RESULT_HMAC_KEY')
+        if not globals()[name]
+    ]
+    if _missing:
+        raise ImproperlyConfigured(f"HMM_SEARCH_BACKEND=lambda needs these set in .env: {', '.join(_missing)}.")
