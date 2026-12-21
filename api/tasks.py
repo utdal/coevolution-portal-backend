@@ -1,17 +1,33 @@
 import io
 import json
+import os
+import pickle
+import shutil
 import tempfile
+from pathlib import Path
 
 import numpy as np
-from celery import shared_task, states
+from celery import chord, shared_task, states
+from celery.utils.log import get_task_logger
 from dca import dca_class
 from dcatoolkit import StructureInformation
 from django.conf import settings
 from django.core.files import File
 from django.core.files.base import ContentFile
+from django.db import OperationalError
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from .awsutils import LambdaUnavailable, list_s3_shards, search_shard_with_lambda
+from .hmmutils import (
+    generate_hmm_and_profiles,
+    hits_to_text_msa,
+    hmmsearch_from_seed,
+    read_hmm,
+    sharded_hmmsearch_from_seed,
+    write_hmm,
+)
+from .mappingutils import get_mapped_residues
 from .models import (
     PDB,
     APIDataObject,
@@ -27,12 +43,12 @@ from .models import (
 from .msautils import (
     filter_by_consecutive_gaps,
     get_first_sequence,
-    get_mapped_residues,
     get_msa_stats,
-    hmmsearch_from_seed,
 )
 from .SEEC.seec import SEECnt
 from .taskutils import APITaskBase
+
+logger = get_task_logger(__name__)
 
 
 @shared_task(base=APITaskBase, bind=True)
@@ -51,20 +67,56 @@ def generate_msa_task(self, seed, msa_name=None, E=None, perc_max_gaps=None):
 
     self.set_progress(message="Doing HMM search...", percent=10)
 
-    preprocessed_msa = hmmsearch_from_seed(seedObj.fasta.path, msa_name, database_path=settings.HMM_DATABASE, E=E)
+    background, hmm, _, _ = generate_hmm_and_profiles(seed_sequence_filepath=seedObj.fasta.path, seed_name=msa_name)
+    
+    if settings.HMM_SEARCH_BACKEND in ("chord", "lambda"):
+        if settings.HMM_SEARCH_BACKEND == "chord":
+            shard_source = settings.HMM_DATABASE_SHARDS
+            shard_paths = sorted(
+                str(path) for path in Path(settings.HMM_DATABASE_SHARDS).glob(settings.HMM_DATABASE_SHARD_PATTERN)
+            )
+        else:
+            # S3 keys instead of filepaths.
+            shard_source = f"s3://{settings.SEARCH_S3_BUCKET}/{settings.SEARCH_S3_SHARD_PREFIX}"
+            shard_paths = list_s3_shards()
+        if not shard_paths:
+            raise FileNotFoundError(f"No shards matching {settings.HMM_DATABASE_SHARD_PATTERN} in {shard_source}")
+        hmm_path = _prepare_search_dir(self.get_task_id(), hmm)
+        work_dir = str(hmm_path.parent)
+        self.set_progress(message=f"Searching {len(shard_paths)} database shards...", percent=5)
+        # The chord's merge step takes over this task's id, so the MSA keeps the id DCA and mapping wait on.
+        raise self.replace(chord(
+            [
+                search_shard.s(
+                    str(hmm_path), shard_path, E, settings.HMM_DATABASE_Z, self.get_task_id(), len(shard_paths)
+                )
+                for shard_path in shard_paths
+            ],
+            merge_msa_shards.s(work_dir, str(seedObj.id), msa_name, perc_max_gaps).on_error(
+                msa_search_failed.s(work_dir)
+            ),
+        ))
 
-    self.set_progress(message="Filtering!", percent=90)
+    hits = hmmsearch_from_seed(background=background, hmm=hmm, database_path=settings.HMM_DATABASE, E=E)
+    preprocessed_msa = hits_to_text_msa(hits)
+
+    _save_msa(self, seedObj, preprocessed_msa, msa_name, perc_max_gaps)
+
+
+def _save_msa(task, seed_obj, text_msa, msa_name, perc_max_gaps, percent=90):
+    """Filter the searched MSA and save it as the MSA object with the task's id (shared by both search paths)."""
+    task.set_progress(message="Filtering!", percent=percent)
 
     msa = MultipleSequenceAlignment.objects.create(
-        id=self.get_task_id(),
-        user=self.get_user(),
+        id=task.get_task_id(),
+        user=task.get_user(),
         expires=timezone.now() + settings.DATA_EXPIRATION,
-        seed=seedObj,
+        seed=seed_obj,
         fasta=ContentFile("", msa_name)
     )
 
     preprocessed_file = io.BytesIO()
-    preprocessed_msa.write(preprocessed_file, "afa")
+    text_msa.write(preprocessed_file, "afa")
     filter_by_consecutive_gaps(preprocessed_file, msa.fasta.path, perc_max_gaps, 50000)
 
     msa.quality = MultipleSequenceAlignment.Qualities.GOOD
@@ -73,7 +125,112 @@ def generate_msa_task(self, seed, msa_name=None, E=None, perc_max_gaps=None):
     msa.cols = cols
     msa.save()
 
-    self.set_progress(message="", percent=100)
+    task.set_progress(message="", percent=100)
+
+
+def _prepare_search_dir(task_id, hmm):
+    """Create the working folder for one sharded search and write its query HMM. Returns the HMM path."""
+    work_dir = Path(settings.MEDIA_ROOT, "tmp", "msa_search", str(task_id))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    hmm_path = work_dir / "query.hmm"
+    write_hmm(hmm, hmm_path)
+    return hmm_path
+
+
+# time_limit kills a stuck shard (e.g. a hung pipe) so the chord fails instead of waiting forever. It must stay
+# below the broker's visibility_timeout (7200 s), or Redis would re-deliver a shard that is still running.
+# Those limits only apply to processes (chord mode); in lambda mode the Lambda's own 900 s limit applies. Throttled or
+# unreachable Lambdas are retried with growing delays (up to 5 minutes apart), since no search started.
+@shared_task(acks_late=True, reject_on_worker_lost=True, soft_time_limit=3300, time_limit=3600,
+             autoretry_for=(LambdaUnavailable,), retry_backoff=True, retry_backoff_max=300, max_retries=10)
+def search_shard(hmm_path, shard_path, E=None, Z=None, parent_task_id=None, n_shards=None):
+    """
+    Search one database shard with the HMM at ``hmm_path`` and pickle the TopHits next to it.
+
+    ``shard_path`` is a local filepath, or an S3 key when HMM_SEARCH_BACKEND is "lambda" (the search Lambda then
+    searches it). If ``parent_task_id`` and ``n_shards`` are given, updates the original task's progress bar.
+    Returns the path of the pickled hits for the merge step.
+    """
+    Z = Z if Z is not None else settings.HMM_DATABASE_Z
+    if settings.HMM_SEARCH_BACKEND == "lambda":
+        hits = search_shard_with_lambda(hmm_path, shard_path, E, Z)
+    else:
+        background, hmm = read_hmm(hmm_path)
+        hits = sharded_hmmsearch_from_seed(
+            background=background,
+            hmm=hmm,
+            E=E,
+            database_path=Path(shard_path),
+            full_db_size=Z,
+        )
+    hits_path = Path(hmm_path).parent / f"{Path(shard_path).name}.hits.pkl"
+    # Write under a temporary name and rename, so a crash never leaves a half-written results file.
+    tmp_path = hits_path.with_name(hits_path.name + ".tmp")
+    with open(tmp_path, "wb") as fh:
+        pickle.dump(hits, fh)
+    os.replace(tmp_path, hits_path)
+
+    if parent_task_id is not None and n_shards:
+        _report_shard_progress(hits_path.parent, parent_task_id, n_shards)
+    return str(hits_path)
+
+
+def _report_shard_progress(work_dir, parent_task_id, n_shards):
+    """Set the original task's progress from the number of finished shards (5% at the start, 90% when all are done)."""
+    finished = len(list(Path(work_dir).glob("*.hits.pkl")))
+    percent = round(5 + 85 * finished / n_shards)
+    # Only move forward: two shards finishing together can't make the bar go back.
+    try:
+        CeleryTaskMeta.objects.filter(id=parent_task_id, percent__lt=percent).update(
+            percent=percent,
+            message=f"Searched {finished} of {n_shards} shards",
+        )
+    except OperationalError as exc:
+        # Progress is cosmetic, so a busy database mustn't fail a shard whose hits are saved. The next shard's
+        # update counts this one's file too, so the bar catches up.
+        logger.warning("Skipped progress update for task %s: %s", parent_task_id, exc)
+
+
+@shared_task(base=APITaskBase, bind=True)
+def merge_msa_shards(self, hits_paths, work_dir, seed_id, msa_name, perc_max_gaps):
+    """
+    Chord callback: merge every shard's hits into one MSA and save it.
+
+    Runs with the id of the original generate_msa_task (it replaced itself with the chord), so APITaskBase records
+    success or failure on the task DCA and mapping are waiting on.
+    """
+    try:
+        self.set_progress(message=f"Merging hits from {len(hits_paths)} shards...", percent=90)
+        all_hits = []
+        for hits_path in hits_paths:
+            with open(hits_path, "rb") as fh:
+                all_hits.append(pickle.load(fh))
+        hits = all_hits[0].merge(*all_hits[1:])
+        if hits.searched_sequences != settings.HMM_DATABASE_Z:
+            logger.warning(
+                "Searched %d sequences but HMM_DATABASE_Z is %d; E-values may be off.",
+                hits.searched_sequences, settings.HMM_DATABASE_Z,
+            )
+        text_msa = hits_to_text_msa(hits)
+        seed_obj = SeedSequence.objects.get(id=seed_id)
+        _save_msa(self, seed_obj, text_msa, msa_name, perc_max_gaps, percent=95)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@shared_task
+def msa_search_failed(request, exc, traceback, work_dir):
+    """
+    Chord error callback: a shard failed, so the merge never runs. Mark the original task failed (``request.id`` is
+    its id) so DCA and mapping stop waiting, and remove the run's working folder.
+    """
+    CeleryTaskMeta.objects.filter(id=request.id).update(
+        state=states.FAILURE,
+        successful=False,
+        time_ended=timezone.now(),
+        message=f"MSA search failed: {exc}"[:255],
+    )
+    shutil.rmtree(work_dir, ignore_errors=True)
 
 
 @shared_task(base=APITaskBase, bind=True, max_retries=None)
