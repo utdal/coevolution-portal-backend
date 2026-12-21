@@ -198,7 +198,8 @@ SPECTACULAR_SETTINGS = {
 # Other settings
 DATA_EXPIRATION = timedelta(days=1)
 TASK_EXPIRATION = timedelta(days=1)
-DELETE_EXPIRED_DATA = False
+# The hourly cleanup deletes expired data only when enabled; set DELETE_EXPIRED_DATA=True in production's .env.
+DELETE_EXPIRED_DATA = os.getenv('DELETE_EXPIRED_DATA', 'False') == 'True'
 HMM_DATABASE = BASE_DIR / 'databases/uniprot_sprot_trembl.fasta.gz'
 DATA_UPLOAD_MAX_MEMORY_SIZE = 2621440000  # 2500 MB
 # Sharded search: one zstd FASTA shard per Celery task, merged afterwards.
